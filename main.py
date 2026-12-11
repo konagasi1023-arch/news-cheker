@@ -477,6 +477,7 @@ class _ArticleParser(HTMLParser):
         self.blocks = {}         # コンテナ id -> [直下の段落テキスト]
         self.scores = {}         # コンテナ id -> 本文らしさのスコア
         self.children = {}       # コンテナ id -> [子コンテナ id]
+        self.parent = {}         # コンテナ id -> 親コンテナ id
         self.counter = 0
         self.skip_depth = 0
         self.current = None      # 収集中の段落テキスト
@@ -514,6 +515,7 @@ class _ArticleParser(HTMLParser):
             self.counter += 1
             if self.stack:
                 self.children.setdefault(self.stack[-1], []).append(self.counter)
+                self.parent[self.counter] = self.stack[-1]
             self.stack.append(self.counter)
             self.blocks[self.counter] = []
             self.link_chars[self.counter] = 0
@@ -571,9 +573,49 @@ class _ArticleParser(HTMLParser):
     # （実測: 本文は千字あたり9〜21個、見出し一覧は2個未満）
     MIN_PERIODS_PER_1000 = 5
 
+    # 本文が見出しごとに別々の枠に分かれているページがある（WPP Media の予測ページは
+    # 前半2,103字と後半2,229字が兄弟の枠で、共通の親には点数が付かず、後半だけが採られて
+    # 前半の予測数字が落ちた。2026-12-11）。点数が最良の MERGE_RATIO 以上で、共通の親が
+    # MERGE_LEVELS 階層以内にある別の枠は、同じ本文の続きとして出現順につなぐ。
+    MERGE_RATIO = 0.6
+    MERGE_LEVELS = 6
+    MERGE_MAX = 4
+
+    def _ancestors(self, cid: int) -> list:
+        chain = []
+        while cid in self.parent:
+            cid = self.parent[cid]
+            chain.append(cid)
+        return chain
+
+    def _mergeable(self, a: int, b: int) -> bool:
+        """a と b が入れ子でなく、共通の親が MERGE_LEVELS 階層以内にあるか"""
+        chain_a, chain_b = self._ancestors(a), self._ancestors(b)
+        if b in chain_a or a in chain_b:
+            return False                 # 入れ子（片方がもう片方の中身）
+        for i, anc in enumerate(chain_a[:self.MERGE_LEVELS]):
+            if anc in chain_b[:self.MERGE_LEVELS]:
+                return True
+        return False
+
     def best_text(self) -> str:
-        """本文らしさが最も高いコンテナのテキストを返す"""
-        best, best_score = "", 0.0
+        """本文らしさが最も高いコンテナ（と、その続きの兄弟の枠）のテキストを返す"""
+        cands = self._candidates()
+        if not cands:
+            return ""
+        cands.sort(key=lambda c: -c[0])
+        chosen = [cands[0]]
+        for score, cid, joined in cands[1:]:
+            if len(chosen) >= self.MERGE_MAX or score < cands[0][0] * self.MERGE_RATIO:
+                break
+            if all(self._mergeable(cid, c[1]) for c in chosen):
+                chosen.append((score, cid, joined))
+        chosen.sort(key=lambda c: c[1])          # 出現順（id は文書順に増える）
+        return "\n".join(c[2] for c in chosen)
+
+    def _candidates(self) -> list:
+        """本文として採れる枠を [(調整後の点数, id, テキスト), ...] で返す"""
+        out = []
         for cid, score in self.scores.items():
             texts = self._collect(cid)
             total = sum(len(t) for t in texts)
@@ -590,9 +632,9 @@ class _ArticleParser(HTMLParser):
             # リンクだらけのコンテナは関連記事一覧なので減点する
             link_ratio = self._link_chars_deep(cid) / max(total, 1)
             adjusted = score * (1 - min(link_ratio, 1.0))
-            if adjusted > best_score:
-                best_score, best = adjusted, joined
-        return best
+            if adjusted > 0:
+                out.append((adjusted, cid, joined))
+        return out
 
 
 def extract_article_body(html: str) -> str:
