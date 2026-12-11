@@ -988,7 +988,8 @@ def _fallback_title(url: str) -> str:
         return url
 
 
-def save_article(url: str, title_hint: str = "", context_hint: str = "") -> dict:
+def save_article(url: str, title_hint: str = "", context_hint: str = "",
+                 paste: bool = False) -> dict:
     """
     記事を取得・分類して Notion に保存する（/webhook と /save の共通処理）。
 
@@ -1020,7 +1021,7 @@ def save_article(url: str, title_hint: str = "", context_hint: str = "") -> dict
         # 「本文つき」で共有し直した本文が届いたら、既存のページに書き足す。
         # 以前は同じ URL なので「保存済み」で弾かれ、入れ直す手段が無かった（2026-09-26）
         try:
-            filled = _fill_existing(existing, url, title_hint, context_hint, token)
+            filled = _fill_existing(existing, url, title_hint, context_hint, token, paste=paste)
         except Exception as e:
             print(f"[WARN] 既存ページへの書き足しに失敗: {type(e).__name__}: {e}")
             filled = None
@@ -1092,18 +1093,30 @@ def save_article(url: str, title_hint: str = "", context_hint: str = "") -> dict
 _BAD_TITLE = re.compile(r"^(www\.)?[\w.-]+\.(com|jp|in|net|org|io)$|^Facebook$|^LinkedIn$", re.I)
 
 
-def _fill_existing(notion_url: str, url: str, title_hint: str, text: str, token: str):
+def _fill_existing(notion_url: str, url: str, title_hint: str, text: str, token: str,
+                   paste: bool = False):
     """
     既存ページに本文が無く、今回の共有に本文があれば、書き足して結果を返す。
     書き足す必要が無ければ None（＝ふつうの「保存済み」）。
+
+    paste=True は、画面の「本文を貼り付けて追加」から来た場合（2026-12-11）。
+    本人が貼ったものなので、短い投稿（Instagram のキャプションなど）でも受け付け、
+    既存の本文が途中で切れていれば（Facebook の説明文は約150〜200字で「...」になる）、
+    貼られた本文のほうが長いときに限って置き換える。
     """
     text = (text or "").strip()
-    if len(text) < 100 or gemini_client.is_title_only({"title": title_hint, "excerpt": text}):
+    if paste:
+        if len(text) < 20:
+            return None
+    elif len(text) < 100 or gemini_client.is_title_only({"title": title_hint, "excerpt": text}):
         return None                      # 今回も本文が無い
     page_id = notion_writer.page_id_of(notion_url)
     cur = notion_writer.read_page(token, page_id)
-    if cur["excerpt"].strip() and not gemini_client.is_title_only(cur):
-        return None                      # 既に本文がある。ふつうの重複
+    have = cur["excerpt"].strip()
+    if have and not gemini_client.is_title_only(cur):
+        # 既に本文がある。ふつうの重複。貼り付けのときだけ、貼った本文が明らかに長ければ置き換える
+        if not (paste and len(text) > len(have) * 1.3):
+            return None
     old_title = cur["title"]
     res = gemini_client.classify(title_hint or ("" if _BAD_TITLE.match(old_title) else old_title),
                                  url, text)
@@ -1173,6 +1186,110 @@ def accepted_message(url: str) -> str:
     return f"📥 受け付けました（{host}）"
 
 
+# 共有直後の画面。「本文を貼り付けて追加」を付けた（2026-12-11 ユーザー「Facebook や LinkedIn の
+# 本文つきで保存したい。X やインスタなども」）。ログイン必須の SNS は、サーバーからは読めない。
+# 本文が入る道は、共有時にアプリが渡してくるか、本人がコピーして貼るかの2つだけ。
+# PWA はクリップボードを勝手に読めないので、本人が貼る操作を1回する形にした。
+# 保存は今まで通り「すぐ返事・裏で保存」。ボタンを押さなければ3秒で閉じる。
+_ACCEPTED_PAGE = """<!DOCTYPE html>
+<html lang="ja"><head><meta charset="utf-8"><title>News Cheker</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+body{font-family:sans-serif;text-align:center;padding:32px 16px;background:#1a1a2e;color:#fff;}
+button{font-size:1em;padding:12px 18px;margin:6px;border:0;border-radius:8px;background:#4285f4;color:#fff;}
+button.sub{background:#444;}
+textarea{width:100%;box-sizing:border-box;height:30vh;margin-top:10px;font-size:1em;padding:8px;
+ border-radius:8px;border:0;background:#fff;color:#000;}
+#box{display:none;} #res{margin-top:14px;word-break:break-all;}
+</style></head><body>
+<h2>__MESSAGE__</h2>
+<div id="open"><button id="openbtn">本文を貼り付けて追加</button></div>
+<div id="box">
+  <p style="opacity:.8;font-size:.9em">投稿の本文をコピーしてから、貼り付けてください。</p>
+  <button class="sub" id="pastebtn">クリップボードから貼り付け</button>
+  <textarea id="t" placeholder="ここに本文を貼り付け"></textarea>
+  <button id="send">追加</button>
+</div>
+<div id="res"></div>
+<script>
+var URL_ = __URL__;
+var timer = setTimeout(function(){window.close();}, 3000);
+document.getElementById('openbtn').onclick = function(){
+  clearTimeout(timer);
+  document.getElementById('open').style.display='none';
+  document.getElementById('box').style.display='block';
+};
+document.getElementById('pastebtn').onclick = function(){
+  if(!navigator.clipboard||!navigator.clipboard.readText){
+    document.getElementById('res').textContent='この端末では自動で貼れません。欄を長押しして貼り付けてください。';return;}
+  navigator.clipboard.readText().then(function(s){document.getElementById('t').value=s;})
+   .catch(function(){document.getElementById('res').textContent='貼り付けが許可されませんでした。欄を長押しして貼り付けてください。';});
+};
+document.getElementById('send').onclick = function(){
+  var t=document.getElementById('t').value.trim(), r=document.getElementById('res');
+  if(t.length<20){r.textContent='本文が短すぎます（20字以上）。';return;}
+  r.textContent='追加しています…（保存の完了を待つため、最大1分ほどかかります）';
+  document.getElementById('send').disabled=true;
+  fetch('/paste',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({url:URL_,text:t})})
+   .then(function(x){return x.json();})
+   .then(function(j){r.textContent=j.message||'完了';document.getElementById('send').disabled=false;
+     if(j.ok){setTimeout(function(){window.close();},3000);}})
+   .catch(function(){r.textContent='❌ 送れませんでした。もう一度押してください。';
+     document.getElementById('send').disabled=false;});
+};
+</script></body></html>"""
+
+
+def accepted_page(message: str, url: str) -> str:
+    """共有直後の画面。url が無い（Facebook の本文だけの共有）ときは貼り付け欄を出さない"""
+    page = _ACCEPTED_PAGE.replace("__MESSAGE__", html_module.escape(message))
+    if not url:
+        # 本文はもう共有で届いている。ボタンを消して、すぐ閉じる
+        page = page.replace('<div id="open">', '<div id="open" style="display:none">')
+        page = page.replace("}, 3000);", "}, 1000);", 1)
+    return page.replace("__URL__", json.dumps(url).replace("</", "<\\/"))
+
+
+@app.post("/paste")
+async def paste_body(request: Request):
+    """
+    共有画面の「本文を貼り付けて追加」。記事の保存（裏で処理中）が終わるのを待ってから、
+    既存のページに本文を書き足す（_fill_existing）。保存より先に貼られても2ページにならない。
+    """
+    import asyncio
+    from starlette.concurrency import run_in_threadpool
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"ok": False, "message": "❌ 受け取れませんでした"}, status_code=400)
+    url = clean_url((body.get("url") or "").strip())
+    text = (body.get("text") or "").strip()
+    if len(text) < 20:
+        return JSONResponse({"ok": False, "message": "本文が短すぎます（20字以上）"})
+    if not url:
+        return JSONResponse({"ok": False, "message": "リンクが無いので書き足せません"})
+
+    # 同じ URL の保存が裏で動いていれば、終わるまで待つ（最大90秒）
+    for _ in range(90):
+        with _in_flight_lock:
+            busy = url in _in_flight
+        if not busy:
+            break
+        await asyncio.sleep(1)
+    try:
+        result = await run_in_threadpool(save_article, url, "", text, True)
+    except Exception as e:
+        print(f"[PASTE-NG] {type(e).__name__}: {str(e)[:200]} - {url}")
+        return JSONResponse({"ok": False, "message": f"❌ 追加に失敗しました：{type(e).__name__}"})
+    if result.get("filled"):
+        return JSONResponse({"ok": True, "message": share_message(result, url)})
+    if result.get("duplicate"):
+        return JSONResponse({"ok": False, "message":
+            "📌 既に同じ本文（か、より長い本文）が入っています。変更はしていません"})
+    return JSONResponse({"ok": True, "message": share_message(result, url)})
+
+
 @app.get("/save")
 async def save_from_share(background_tasks: BackgroundTasks, url: str = "", title: str = "",
                           text: str = "", wait: int = 0):
@@ -1213,12 +1330,8 @@ async def save_from_share(background_tasks: BackgroundTasks, url: str = "", titl
 
     if not wait:
         background_tasks.add_task(save_in_background, clean_url(url) if url else "", title, shared_text)
-        return HTMLResponse(content=f"""<!DOCTYPE html>
-<html lang="ja"><head><meta charset="utf-8"><title>News Cheker</title></head>
-<body style="font-family:sans-serif;text-align:center;padding:40px 20px;background:#1a1a2e;color:#fff;">
-<h2>{html_module.escape(accepted_message(url))}</h2>
-<script>setTimeout(()=>window.close(),1000);</script>
-</body></html>""")
+        return HTMLResponse(content=accepted_page(
+            accepted_message(url), clean_url(url) if url else ""))
 
     try:
         result = save_article(clean_url(url) if url else "", title, shared_text)
