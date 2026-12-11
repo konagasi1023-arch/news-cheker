@@ -2,3 +2,5 @@ fastapi==0.115.0
 uvicorn[standard]==0.30.0
 # Text of PDF documents; the figures are read by gemini_client.describe_pdf
 pypdf==6.13.2
+# PWA share target posts multipart/form-data (screenshots shared from LinkedIn etc.)
+python-multipart==0.0.20

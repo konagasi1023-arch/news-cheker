@@ -863,13 +863,17 @@ async def manifest():
             {"src": "/icon-512.png", "sizes": "512x512", "type": "image/png"},
             {"src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable"}
         ],
+        # POST にして画像も受け取る（2026-12-11 LinkedIn は本文をコピーできないので、
+        # スクショを共有して文字を読み取る）。入れ替わるまでの古い PWA 用に GET /save も残す
         "share_target": {
             "action": "/save",
-            "method": "GET",
+            "method": "POST",
+            "enctype": "multipart/form-data",
             "params": {
                 "title": "title",
                 "text": "text",
-                "url": "url"
+                "url": "url",
+                "files": [{"name": "images", "accept": ["image/*"]}]
             }
         }
     }
@@ -1293,6 +1297,134 @@ async def paste_body(request: Request):
 @app.get("/save")
 async def save_from_share(background_tasks: BackgroundTasks, url: str = "", title: str = "",
                           text: str = "", wait: int = 0):
+    """PWA シェアターゲット（GET の旧版）。共有の中身の扱いは _receive_share と同じ"""
+    return await _receive_share(background_tasks, url, title, text, wait)
+
+
+# スクショ共有（2026-12-11 ユーザー「LinkedIn は本文コピーがそもそもできない」→ 案B）。
+# 画面に見えている文字を Gemini に書き起こさせて、本文として保存する。
+SHOT_MAX_IMAGES = 6
+SHOT_MAX_BYTES = 14_000_000      # inlineData はリクエスト全体で 20MB まで（base64 で 4/3 に膨らむ）
+
+SHOT_PROMPT = """これは SNS（LinkedIn・Instagram・Facebook・X など）の投稿か、記事のスクリーンショットです。
+複数枚あるときは、上から下へ続いている1つの投稿として扱ってください。
+
+投稿（記事）の本文を、書かれているとおり一字一句そのまま書き起こしてください。
+- 要約・翻訳・言い換え・補足はしないこと。読めない字は推測で埋めず「□」にする。
+- 画像どうしで重なって写っている部分は1回だけ書く。
+- 含めないもの：ステータスバー、アプリのボタンやメニュー、「いいね」やコメント数、
+  コメント欄、広告、「もっと見る」などの操作の文言、ハッシュタグ以外の飾り。
+- 投稿にリンクのカード（記事の見出しとサイト名）があれば、本文の最後に
+  「リンク先：見出し（サイト名）」と1行で書く。
+
+JSON だけを返すこと（前後に文章やコードブロックを付けない）:
+{"author": "投稿者名（分からなければ空）", "text": "本文"}"""
+
+
+def read_screenshots(images: list) -> dict:
+    """
+    スクショから投稿の本文を書き起こす。images は [(bytes, mime), ...]。
+    検索は付けない（書かれている文字だけが欲しい。補われると本文が変わる）。
+    """
+    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        raise RuntimeError("GEMINI_API_KEY が設定されていません")
+    import base64
+    parts = [{"text": SHOT_PROMPT}]
+    for data, mime in images:
+        parts.append({"inlineData": {"mimeType": mime, "data": base64.b64encode(data).decode()}})
+    payload = {
+        "contents": [{"role": "user", "parts": parts}],
+        "generationConfig": {"temperature": 0, "maxOutputTokens": 8000,
+                             "responseMimeType": "application/json"},
+    }
+    req = urllib.request.Request(
+        f"{gemini_client.GEMINI_API_BASE}/{gemini_client.GEMINI_MODEL}:generateContent?key={api_key}",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"}, method="POST")
+    with urllib.request.urlopen(req, timeout=180) as resp:
+        res = json.loads(resp.read().decode("utf-8"))
+    cand = (res.get("candidates") or [{}])[0]
+    raw = "".join(p.get("text", "") for p in cand.get("content", {}).get("parts", []))
+    raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw.strip())
+    try:
+        out = json.loads(raw)
+    except Exception:
+        raise RuntimeError(f"書き起こしを読めませんでした（{cand.get('finishReason')}）: {raw[:120]}")
+    return {"author": str(out.get("author") or "").strip(),
+            "text": str(out.get("text") or "").strip()}
+
+
+def save_screenshots_in_background(images: list, url: str, title: str, text: str) -> None:
+    """スクショを書き起こして保存する。リンクも一緒に来たら、そのページに本文として足す"""
+    try:
+        shot = read_screenshots(images)
+    except Exception as e:
+        print(f"[SHOT-NG] 書き起こし失敗 {type(e).__name__}: {str(e)[:200]}")
+        return
+    body = shot["text"]
+    if len(body) < 20:
+        print(f"[SHOT-NG] 本文が読み取れませんでした（{len(body)}字）")
+        return
+    if shot["author"]:
+        body = f"投稿者：{shot['author']}\n\n{body}"
+    # 共有テキストに本文以外（コメント等）が来ていれば、書き起こしの後ろに残す
+    extra = (text or "").strip()
+    if extra and extra not in body:
+        body = f"{body}\n\n{extra}"
+    key = url or body[:120]
+    with _in_flight_lock:
+        if key in _in_flight:
+            print(f"[SKIP] 処理中の共有と同じ: {key[:80]}")
+            return
+        _in_flight.add(key)
+    try:
+        # paste=True：本人が送った本文として扱う（既存ページの短い本文は置き換える）
+        result = save_article(clean_url(url) if url else "", title, body, True)
+        print(f"[SHOT] {len(images)}枚 {share_message(result, url)} - {url or '（リンクなし）'}")
+    except Exception as e:
+        print(f"[SHOT-NG] 保存失敗 {type(e).__name__}: {str(e)[:200]}")
+    finally:
+        with _in_flight_lock:
+            _in_flight.discard(key)
+
+
+@app.post("/save")
+async def save_from_share_post(request: Request, background_tasks: BackgroundTasks):
+    """
+    PWA シェアターゲット（POST）。リンク・本文の共有は GET と同じ扱い。
+    画像が付いていたら（スクショの共有）、文字を書き起こして保存する。
+    """
+    form = await request.form()
+    url = str(form.get("url") or "")
+    title = str(form.get("title") or "")
+    text = str(form.get("text") or "")
+    images, total = [], 0
+    for f in form.getlist("images"):
+        if not hasattr(f, "read"):
+            continue
+        mime = (getattr(f, "content_type", "") or "").lower()
+        data = await f.read()
+        if not data or not mime.startswith("image/"):
+            continue
+        if len(images) >= SHOT_MAX_IMAGES or total + len(data) > SHOT_MAX_BYTES:
+            print(f"[SHOT] 枚数・容量の上限で {f.filename} を読み飛ばしました")
+            continue
+        images.append((data, mime))
+        total += len(data)
+    if images:
+        if not url:
+            m = re.search(r'https?://\S+', f"{text}\n{title}")
+            url = m.group() if m else ""
+        shared = re.sub(r'https?://\S+', '', text).strip(" -\n")
+        background_tasks.add_task(save_screenshots_in_background, images, url, "", shared)
+        return HTMLResponse(content=accepted_page(
+            f"📥 スクショを受け付けました（{len(images)}枚）", ""))
+    return await _receive_share(background_tasks, url, title, text, 0)
+
+
+async def _receive_share(background_tasks: BackgroundTasks, url: str = "", title: str = "",
+                         text: str = "", wait: int = 0):
     """PWA シェアターゲット：Chrome の共有から URL を受信して Notion に保存"""
     # URL がどの欄に入ってくるかは共有元によって違うので、全部から探す
     if not url:
