@@ -1338,12 +1338,26 @@ def read_screenshots(images: list) -> dict:
         "generationConfig": {"temperature": 0, "maxOutputTokens": 8000,
                              "responseMimeType": "application/json"},
     }
-    req = urllib.request.Request(
-        f"{gemini_client.GEMINI_API_BASE}/{gemini_client.GEMINI_MODEL}:generateContent?key={api_key}",
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"}, method="POST")
-    with urllib.request.urlopen(req, timeout=180) as resp:
-        res = json.loads(resp.read().decode("utf-8"))
+    # 無料枠は flash が1日20回しかない（レポート生成と取り合う）。分類と同じ lite 系
+    # （1日500回）を先に使い、枠切れ・404・5xx なら次のモデルへ回す
+    res, errors = None, []
+    for model in gemini_client.CLASSIFY_MODELS + [gemini_client.GEMINI_MODEL]:
+        req = urllib.request.Request(
+            f"{gemini_client.GEMINI_API_BASE}/{model}:generateContent?key={api_key}",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"}, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=180) as resp:
+                res = json.loads(resp.read().decode("utf-8"))
+            print(f"[SHOT] 読み取りモデル: {model}" + (f"（飛ばした: {', '.join(errors)}）" if errors else ""))
+            break
+        except urllib.error.HTTPError as e:
+            errors.append(f"{model}:{e.code}")
+            if e.code in (429, 404) or e.code >= 500:
+                continue
+            raise
+    if res is None:
+        raise RuntimeError(f"どのモデルでも読み取れませんでした: {', '.join(errors)}")
     cand = (res.get("candidates") or [{}])[0]
     raw = "".join(p.get("text", "") for p in cand.get("content", {}).get("parts", []))
     raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw.strip())
