@@ -480,6 +480,7 @@ class _ArticleParser(HTMLParser):
         self.parent = {}         # コンテナ id -> 親コンテナ id
         self.counter = 0
         self.skip_depth = 0
+        self.skip_stack = []     # 開いている読み飛ばし要素（閉じ忘れに耐えるため種類を覚える）
         self.current = None      # 収集中の段落テキスト
         self.link_chars = {}     # コンテナ id -> リンク内の文字数
         self.in_link = False
@@ -506,7 +507,8 @@ class _ArticleParser(HTMLParser):
         # スキップ対象の入れ子だけを数える（他のタグでは増やさない）
         if tag in self.SKIP:
             self._flush()
-            self.skip_depth += 1
+            self.skip_stack.append(tag)
+            self.skip_depth = len(self.skip_stack)
             return
         if self.skip_depth:
             return
@@ -527,7 +529,14 @@ class _ArticleParser(HTMLParser):
 
     def handle_endtag(self, tag):
         if tag in self.SKIP:
-            self.skip_depth = max(0, self.skip_depth - 1)
+            # 閉じタグに対応する開きタグまで一緒に閉じる。東洋経済は
+            # <button>ログイン</a> のように閉じ方を間違えており、数だけで数えると
+            # 読み飛ばしが永久に終わらず、本文の段落が1つも拾われなかった（2026-12-11）。
+            # 対応する開きタグが無い閉じタグは無視する
+            if tag in self.skip_stack:
+                while self.skip_stack and self.skip_stack.pop() != tag:
+                    pass
+            self.skip_depth = len(self.skip_stack)
             return
         if self.skip_depth:
             return
@@ -720,6 +729,45 @@ def _read_embedded_pdf(pdf_url: str) -> dict:
     return pdf if (pdf["body"] or pdf["note"]) else {}
 
 
+def _full_page_url(url: str) -> str:
+    """
+    複数ページに分かれた記事を、1枚で全文が出る形のURLにする。
+    東洋経済オンラインは記事が5ページ前後に分かれ、ふつうのURLだと1ページ目の
+    途中までしかHTMLに入らない。?display=b を付けると全ページが1枚に並ぶ（2026-12-11）。
+    """
+    p = urlparse(url)
+    if p.netloc.endswith("toyokeizai.net") and p.path.startswith("/articles/") \
+            and "display=" not in p.query and "page=" not in p.query:
+        return url + ("&" if p.query else "?") + "display=b"
+    return url
+
+
+TOYOKEIZAI_MAX_PAGES = 8
+
+
+def _toyokeizai_rest_pages(url: str, first_html: str) -> str:
+    """
+    東洋経済オンラインの2ページ目以降の本文をつないで返す。
+    ?display=b でも HTML に入るのは1ページ目だけで、2ページ目以降は ?page=N で別に取る
+    （ページ数は目次のリンク ?page=N の最大値。2026-12-11 に実測）。
+    取れなかったページは飛ばす（1ページ目だけでも保存できるように）。
+    """
+    pages = [int(n) for n in re.findall(r"\?page=(\d+)", first_html)]
+    last = min(max(pages or [1]), TOYOKEIZAI_MAX_PAGES)
+    base = url.split("?")[0]
+    parts = []
+    for n in range(2, last + 1):
+        try:
+            html = _download_html(f"{base}?page={n}")
+        except Exception as e:
+            print(f"[warn] 東洋経済 {n}ページ目を取れませんでした: {type(e).__name__}")
+            continue
+        text = extract_article_body(html) if html else ""
+        if text and not any(b in text for b in _BLOCK_NOTICES):
+            parts.append(text)
+    return "\n".join(parts)
+
+
 def fetch_meta(url: str) -> dict:
     """
     URL からタイトル・本文抜粋・本文を取得する。
@@ -747,7 +795,7 @@ def fetch_meta(url: str) -> dict:
         target = original_url = sn["url"]
         site = sn["site"]
 
-    raw, content_type, final_url = _download_raw(target)
+    raw, content_type, final_url = _download_raw(_full_page_url(target))
 
     if raw and looks_like_pdf(raw, content_type, final_url or target):
         # 読み込み上限で切れていたら、取り直しが要る（途中までの PDF は開けない）
@@ -797,6 +845,12 @@ def fetch_meta(url: str) -> dict:
     body = extract_article_body(html)
     if from_smartnews_preview:
         body = _strip_smartnews_chrome(body)
+    elif body and urlparse(final_url or target).netloc.endswith("toyokeizai.net"):
+        rest = _toyokeizai_rest_pages(final_url or target, html)
+        if rest:
+            body = f"{body}\n{rest}"
+        # 各ページ末尾の「次ページが続きます：【…】」は本文ではない
+        body = re.sub(r"[ \t]*次ページが続きます[：:][^\n]*\n?", "", body).strip()
     # 東洋経済は機械からの取得に本文の代わりに「コンテンツブロックを無効に」という通知を返す
     # （2026-09-20・09-27 の2回、レポートに「確認できませんでした」の項目が出た）。
     # 通知は本文ではない。SmartNews 経由なら、SmartNews のページにある書き出しで代える
